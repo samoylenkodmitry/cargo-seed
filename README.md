@@ -36,16 +36,23 @@ cargo seed maintain --root ~/projects   # e.g. hourly
 
 runs these three, which also work alone (without `--apply` they only report):
 
-- `gc`: removes whole targets, least recently built first: every target
-  unused for 3 days (`--max-idle-days`), then more until 50 GB are free
-  (`--min-free-gb`). A repository nobody works on costs no disk.
 - `prune`: removes incremental state no build touched for an hour, and builds
   that a newer build of the same unit replaced, such as the old build left by
-  a dependency update.
+  a dependency update. A replaced build stays while it is less than an hour
+  older than the newer one, or 3 hours in a target built in the last 2 hours.
+  When a build runs, `prune` waits 60 seconds for its end (`--wait-seconds`),
+  then leaves the target alone.
+- `gc`: removes whole targets, least recently built first: every target
+  unused for 3 days (`--max-idle-days`), then more until 50 GB are free
+  (`--min-free-gb`). A target built in the last 2 hours stays. So does
+  everything in a target that cargo did not make, such as the results of a
+  test run.
 - `dedupe`: makes identical build files across targets share disk blocks.
 
-Targets with a build running or finished recently are left alone. A removed
-target or build costs a rebuild if it is needed again.
+A removed target or build costs a rebuild if it is needed again.
+
+Cargo 1.100 and later keep each build in `build/<package>/<hash>`. Older cargo
+spreads it over `.fingerprint`, `deps` and `build`. cargo-seed reads both.
 
 ## Parallel front end
 

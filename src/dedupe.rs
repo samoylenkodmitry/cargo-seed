@@ -1,58 +1,70 @@
 //! Identical build files across cargo targets share disk blocks.
 //!
 //! Repositories and worktrees that build the same crate with the same flags
-//! hold byte-identical files under the same name (`deps/lib<crate>-<hash>`).
+//! hold byte-identical files under the same name and hash.
 //! Each copy after the first becomes a clone of it: APFS clones it, btrfs and
 //! XFS share the extents through the kernel's dedupe call, which compares the
 //! bytes itself. The content and every file's metadata stay as they were, and
 //! a later write to either copy gets blocks of its own.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::target_dir::{cargo_targets, profile_dirs};
+use crate::target_dir::{cargo_targets, newest_build, profile_dirs, units};
 
 /// Smaller files cost more to compare than they free.
 const MIN_SIZE: u64 = 64 * 1024;
 /// A target written within this long has a build in flight.
 const BUSY: Duration = Duration::from_secs(15 * 60);
 
+/// The compiled files among `paths`: rustc writes them side by side, into
+/// `deps` or into a unit's `out`.
+fn files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let out = fs::read_dir(path.join("out")).into_iter().flatten();
+            found.extend(out.flatten().map(|entry| entry.path()));
+        } else {
+            found.push(path.clone());
+        }
+    }
+    found
+}
+
 /// `cargo seed dedupe --root DIR [--apply]`
 pub(crate) fn dedupe(root: &Path, apply: bool) -> io::Result<()> {
-    let mut groups: HashMap<(String, u64), Vec<PathBuf>> = HashMap::new();
+    let mut groups: HashMap<(String, OsString, u64), Vec<PathBuf>> = HashMap::new();
     let now = SystemTime::now();
     for target in cargo_targets(root)? {
-        let profiles = profile_dirs(&target)?;
-        let busy = profiles.iter().any(|profile| {
-            fs::metadata(profile.join(".fingerprint"))
-                .and_then(|meta| meta.modified())
-                .is_ok_and(|built| now.duration_since(built).unwrap_or_default() < BUSY)
-        });
-        if busy {
+        // A target can go away meanwhile, with its worktree.
+        let Ok(Some(built)) = newest_build(&target) else {
+            continue;
+        };
+        if now.duration_since(built).unwrap_or_default() < BUSY {
             continue;
         }
-        for profile in profiles {
-            for entry in fs::read_dir(profile.join("deps"))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let meta = entry.metadata()?;
+        for unit in profile_dirs(&target)?.iter().flat_map(|dir| units(dir)) {
+            for path in files(&unit.paths) {
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
                 if meta.is_file() && meta.len() >= MIN_SIZE {
-                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let name = path.file_name().unwrap_or_default().to_owned();
                     groups
-                        .entry((name, meta.len()))
+                        .entry((unit.hash.clone(), name, meta.len()))
                         .or_default()
-                        .push(entry.path());
+                        .push(path);
                 }
             }
         }
     }
     let (mut shared_bytes, mut shared_files) = (0u64, 0usize);
-    for ((_, size), paths) in groups {
+    for ((_, _, size), paths) in groups {
         let Some((first, rest)) = paths.split_first() else {
             continue;
         };

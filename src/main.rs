@@ -30,23 +30,25 @@ usage:
       Make `git worktree add` copy a target into every new worktree.
   cargo seed clone [TREE] [--from WORKTREE]
       Copy a target into TREE, a worktree that has none.
-  cargo seed prune [REPO] [--root DIR] [--idle-minutes N] [--apply]
+  cargo seed prune [REPO] [--root DIR] [--idle-minutes N] [--wait-seconds N]
+                   [--apply]
       Remove from the targets of the repository's worktrees, or of every
       cargo target under DIR, the incremental state no build touched for N
       minutes (default 60) and the builds a newer build of the same unit
-      replaced.
+      replaced. A target with a build running gets N seconds to finish it
+      (default 60), then stays as it is.
   cargo seed dedupe --root DIR [--apply]
       Make byte-identical build files across the targets under DIR share disk
       blocks (APFS, btrfs, XFS).
   cargo seed gc --root DIR [--min-free-gb N] [--max-idle-days N] [--apply]
       Remove whole targets under DIR, least recently built first: every one
       unused for N days (default 3), then more until N GB are free
-      (default 50).
+      (default 50). Targets with a build running or finished in the last 2
+      hours stay, and so does everything that cargo did not make.
   cargo seed maintain --root DIR
-      gc, prune and dedupe with their defaults, applied: for a scheduled job.
+      prune, gc and dedupe with their defaults, applied: for a scheduled job.
 
-Targets with a build running or finished recently are left alone. Without
---apply, prune, dedupe and gc only report.
+Without --apply, prune, dedupe and gc only report.
 ";
 
 /// The options of every command; each reads the ones it takes.
@@ -57,6 +59,7 @@ struct Options {
     hook: bool,
     apply: bool,
     idle_minutes: u64,
+    wait_seconds: u64,
     min_free_gb: u64,
     max_idle_days: u64,
 }
@@ -84,6 +87,7 @@ fn parse(rest: &[String]) -> Result<Options, String> {
         hook: false,
         apply: false,
         idle_minutes: 60,
+        wait_seconds: 60,
         min_free_gb: 50,
         max_idle_days: 3,
     };
@@ -107,6 +111,7 @@ fn parse(rest: &[String]) -> Result<Options, String> {
             "--hook" => options.hook = true,
             "--apply" => options.apply = true,
             "--idle-minutes" => options.idle_minutes = number(rest.next(), "--idle-minutes")?,
+            "--wait-seconds" => options.wait_seconds = number(rest.next(), "--wait-seconds")?,
             "--min-free-gb" => options.min_free_gb = number(rest.next(), "--min-free-gb")?,
             "--max-idle-days" => options.max_idle_days = number(rest.next(), "--max-idle-days")?,
             flag if flag.starts_with('-') => {
@@ -133,6 +138,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let options = parse(rest)?;
     let idle = Duration::from_secs(options.idle_minutes * 60);
+    let wait = Duration::from_secs(options.wait_seconds);
     let max_idle = Duration::from_secs(options.max_idle_days * 86_400);
     let min_free = options.min_free_gb * 1_000_000_000;
     let root = || {
@@ -150,14 +156,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 None => prune::Scope::Repo(options.path.clone()),
             },
             idle,
+            wait,
             options.apply,
         ),
         "dedupe" => dedupe::dedupe(&root()?, options.apply),
         "gc" => gc::gc(&root()?, min_free, max_idle, options.apply),
         "maintain" => {
             let root = root()?;
-            gc::gc(&root, min_free, max_idle, true)
-                .and_then(|()| prune::prune(prune::Scope::Root(root.clone()), idle, true))
+            // A prune costs less than a whole target, so it makes room first.
+            prune::prune(prune::Scope::Root(root.clone()), idle, wait, true)
+                .and_then(|()| gc::gc(&root, min_free, max_idle, true))
                 .and_then(|()| dedupe::dedupe(&root, true))
         }
         other => return Err(format!("unknown command {other}\n\n{USAGE}")),

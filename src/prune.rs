@@ -7,13 +7,17 @@ use std::time::{Duration, SystemTime};
 use crate::build_lock::BuildLock;
 use crate::disk::gigabytes;
 use crate::git::Checkout;
-use crate::target_dir::{cargo_targets, incremental_crate_dirs, newest_build, profile_dirs};
+use crate::target_dir::{
+    STAGED_SUFFIX, cargo_targets, incremental_crate_dirs, newest_build, profile_dirs, units,
+};
 
-/// A target written within this long has a build in flight.
-const BUSY: Duration = Duration::from_secs(15 * 60);
 /// Builds of one unit made this close together belong to the same build
 /// session, where cargo can need two of them at once.
 const SAME_SESSION: Duration = Duration::from_secs(60 * 60);
+/// The same for a target built in the last `RECENT`: people switch between
+/// branches and feature sets there, and each of them needs its own build.
+const SAME_WORK: Duration = Duration::from_secs(3 * 60 * 60);
+const RECENT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Which targets a prune looks at.
 pub(crate) enum Scope {
@@ -55,11 +59,12 @@ impl Swept {
     }
 }
 
-/// `cargo seed prune [REPO] [--root DIR] [--idle-minutes N] [--apply]`
+/// `cargo seed prune [REPO] [--root DIR] [--idle-minutes N] [--wait-seconds N] [--apply]`
 ///
-/// Targets with a build running or finished in the last 15 minutes are left
-/// alone: tests may still run from them.
-pub(crate) fn prune(scope: Scope, idle: Duration, apply: bool) -> io::Result<()> {
+/// A target that a build uses waits for its turn, for `wait` at most. While
+/// the prune holds cargo's locks it only renames, so a build that starts then
+/// waits for a moment. The delete follows without a lock.
+pub(crate) fn prune(scope: Scope, idle: Duration, wait: Duration, apply: bool) -> io::Result<()> {
     let targets = match scope {
         Scope::Repo(repo) => Checkout::new(&repo)
             .worktrees()?
@@ -69,19 +74,19 @@ pub(crate) fn prune(scope: Scope, idle: Duration, apply: bool) -> io::Result<()>
             .collect(),
         Scope::Root(root) => cargo_targets(&root)?,
     };
-    let now = SystemTime::now();
     let mut total = Swept::default();
     for target in targets {
-        let recent = newest_build(&target)?.is_some_and(|built| age(now, built) < BUSY);
-        if recent || BuildLock::try_shared(&target)?.is_none() {
-            println!("{}: a build is in flight; kept", target.display());
-            continue;
+        match prune_target(&target, idle, wait, apply) {
+            Ok(Some(swept)) => {
+                if !swept.is_empty() {
+                    println!("{}: {}", target.display(), swept.describe());
+                }
+                total.add(&swept);
+            }
+            Ok(None) => println!("{}: a build is in flight; kept", target.display()),
+            // Such as a worktree that somebody removed meanwhile.
+            Err(error) => println!("{}: {error}", target.display()),
         }
-        let swept = sweep(&target, idle, apply)?;
-        if !swept.is_empty() {
-            println!("{}: {}", target.display(), swept.describe());
-        }
-        total.add(&swept);
     }
     let verb = if apply {
         "removed"
@@ -92,47 +97,116 @@ pub(crate) fn prune(scope: Scope, idle: Duration, apply: bool) -> io::Result<()>
     Ok(())
 }
 
-/// Removes from `target` the incremental state of crates no build touched
-/// for `idle`, and every build a newer build of the same unit replaced.
+/// What went from `target`, or `None` while a build runs in it.
+fn prune_target(
+    target: &Path,
+    idle: Duration,
+    wait: Duration,
+    apply: bool,
+) -> io::Result<Option<Swept>> {
+    let mut swept = Swept::default();
+    if !apply {
+        let trash = find(target, idle)?;
+        for path in &trash.incremental {
+            swept.incremental_bytes += size(path)?;
+        }
+        for path in &trash.superseded {
+            swept.superseded_bytes += size(path)?;
+        }
+        swept.incremental_dirs = trash.incremental.len();
+        swept.superseded_units = trash.superseded_units;
+        return Ok(Some(swept));
+    }
+    let staged = target.join(format!("pruned{STAGED_SUFFIX}"));
+    // The rest of a run that something stopped.
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    // Sizes need most of the time, so they wait until the lock is free again.
+    let trash = {
+        let Some(_lock) = BuildLock::wait_shared(target, wait)? else {
+            return Ok(None);
+        };
+        let trash = find(target, idle)?;
+        for (name, paths) in [
+            ("incremental", &trash.incremental),
+            ("superseded", &trash.superseded),
+        ] {
+            if paths.is_empty() {
+                continue;
+            }
+            fs::create_dir_all(staged.join(name))?;
+            for (at, path) in paths.iter().enumerate() {
+                // Windows renames nothing that a program has open. It stays.
+                if let Err(error) = fs::rename(path, staged.join(name).join(at.to_string())) {
+                    println!("{}: {error}", path.display());
+                }
+            }
+        }
+        trash
+    };
+    if staged.exists() {
+        for (name, bytes) in [
+            ("incremental", &mut swept.incremental_bytes),
+            ("superseded", &mut swept.superseded_bytes),
+        ] {
+            if staged.join(name).exists() {
+                *bytes = size(&staged.join(name))?;
+            }
+        }
+        fs::remove_dir_all(&staged)?;
+    }
+    swept.incremental_dirs = trash.incremental.len();
+    swept.superseded_units = trash.superseded_units;
+    Ok(Some(swept))
+}
+
+/// The paths that a prune removes from a target.
+#[derive(Default)]
+struct Trash {
+    incremental: Vec<PathBuf>,
+    superseded: Vec<PathBuf>,
+    superseded_units: usize,
+}
+
+/// What a prune removes from `target`: the incremental state of crates that
+/// no build touched for `idle`, and every build that a newer build of the same
+/// unit replaced.
 ///
 /// Incremental state is most of a busy target, one directory per crate,
 /// feature set, profile and test target; rustc renews a crate's directory
-/// with every session, so its mtime is the crate's last build. Superseded
-/// builds pile up in `deps/`: a dependency update or a new compiler builds
-/// every dependent unit again under a new hash, and cargo keeps the old ones.
+/// with every session, so its mtime is the crate's last build. Replaced
+/// builds pile up too: a dependency update or a new compiler builds every
+/// dependent unit again under a new hash, and cargo keeps the old ones.
 /// Either kind costs at most a rebuild if it is needed again.
-pub(crate) fn sweep(target: &Path, idle: Duration, apply: bool) -> io::Result<Swept> {
+fn find(target: &Path, idle: Duration) -> io::Result<Trash> {
     let now = SystemTime::now();
-    let mut swept = Swept::default();
+    let mut trash = Trash::default();
     for crate_dir in incremental_crate_dirs(target)? {
-        if age(now, fs::metadata(&crate_dir)?.modified()?) < idle {
-            continue;
-        }
-        swept.incremental_bytes += size(&crate_dir)?;
-        swept.incremental_dirs += 1;
-        if apply {
-            fs::remove_dir_all(&crate_dir)?;
+        if age(now, fs::metadata(&crate_dir)?.modified()?) >= idle {
+            trash.incremental.push(crate_dir);
         }
     }
+    let in_use = newest_build(target)?.is_some_and(|built| age(now, built) < RECENT);
+    let session = if in_use { SAME_WORK } else { SAME_SESSION };
     for profile in profile_dirs(target)? {
-        for unit in superseded_units(&profile)? {
-            swept.superseded_bytes += remove_unit(&profile, &unit, apply)?;
-            swept.superseded_units += 1;
+        for unit in superseded_units(&profile, session)? {
+            trash.superseded.extend(unit);
+            trash.superseded_units += 1;
         }
     }
-    Ok(swept)
+    Ok(trash)
 }
 
-/// Fingerprint directory names of the builds in `profile` that a newer build
-/// of the same unit replaced: same package, target, features, profile, path,
-/// kind and flags, with other dependencies or another compiler.
-fn superseded_units(profile: &Path) -> io::Result<Vec<String>> {
-    let mut groups: HashMap<String, Vec<(SystemTime, String)>> = HashMap::new();
-    for unit in fs::read_dir(profile.join(".fingerprint"))? {
-        let unit = unit?;
-        let name = unit.file_name().to_string_lossy().into_owned();
-        let built = unit.metadata()?.modified()?;
-        for record in fs::read_dir(unit.path())? {
+/// The paths of each build in `profile` that a newer build of the same unit
+/// replaced `session` or more later: same package, target, features, profile,
+/// path, kind and flags, with other dependencies or another compiler.
+fn superseded_units(profile: &Path, session: Duration) -> io::Result<Vec<Vec<PathBuf>>> {
+    let units = units(profile);
+    let mut groups: HashMap<String, Vec<(SystemTime, usize)>> = HashMap::new();
+    for (at, unit) in units.iter().enumerate() {
+        let built = unit.built()?;
+        for record in fs::read_dir(&unit.fingerprint)? {
             let record = record?.path();
             if record.extension().is_none_or(|ext| ext != "json") {
                 continue;
@@ -145,71 +219,29 @@ fn superseded_units(profile: &Path) -> io::Result<Vec<String>> {
             for varying in ["rustc", "deps", "local"] {
                 fields.remove(varying);
             }
-            let package = name
-                .rsplit_once('-')
-                .map_or(name.as_str(), |(package, _)| package);
             let record_name = record.file_name().unwrap_or_default().to_string_lossy();
             let key = format!(
-                "{package}\0{record_name}\0{}",
+                "{}\0{record_name}\0{}",
+                unit.package,
                 serde_json::Value::Object(fields)
             );
-            groups.entry(key).or_default().push((built, name.clone()));
+            groups.entry(key).or_default().push((built, at));
         }
     }
-    let mut superseded = Vec::new();
-    for mut builds in groups.into_values() {
-        builds.sort();
-        let Some(&(newest, _)) = builds.last() else {
+    let mut replaced = vec![false; units.len()];
+    for builds in groups.values() {
+        let Some(&(newest, _)) = builds.iter().max() else {
             continue;
         };
-        superseded.extend(
-            builds
-                .into_iter()
-                .filter(|(built, _)| age(newest, *built) >= SAME_SESSION)
-                .map(|(_, name)| name),
-        );
+        for &(built, at) in builds {
+            replaced[at] |= age(newest, built) >= session;
+        }
     }
-    superseded.sort();
-    superseded.dedup();
-    Ok(superseded)
-}
-
-/// Removes one build: its fingerprint, its `deps/` files and its `build/`
-/// directory. Returns the bytes they held.
-fn remove_unit(profile: &Path, unit: &str, apply: bool) -> io::Result<u64> {
-    let Some((_, hash)) = unit.rsplit_once('-') else {
-        return Ok(0);
-    };
-    let mut paths = vec![
-        profile.join(".fingerprint").join(unit),
-        profile.join("build").join(unit),
-    ];
-    for entry in fs::read_dir(profile.join("deps"))
+    Ok(units
         .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let stem = name.split_once('.').map_or(name.as_str(), |(stem, _)| stem);
-        if stem
-            .rsplit_once('-')
-            .is_some_and(|(_, candidate)| candidate == hash)
-        {
-            paths.push(entry.path());
-        }
-    }
-    let mut bytes = 0;
-    for path in paths.into_iter().filter(|path| path.exists()) {
-        bytes += size(&path)?;
-        if apply {
-            if path.is_dir() {
-                fs::remove_dir_all(&path)?
-            } else {
-                fs::remove_file(&path)?
-            }
-        }
-    }
-    Ok(bytes)
+        .zip(replaced)
+        .filter_map(|(unit, replaced)| replaced.then_some(unit.paths))
+        .collect())
 }
 
 fn age(now: SystemTime, then: SystemTime) -> Duration {
