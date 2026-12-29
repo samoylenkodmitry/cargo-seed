@@ -82,3 +82,10 @@ On a 41-crate workspace with 698 packages:
 - `prune` removed 12.3 GB from one 42 GB target.
 
 Tested on macOS, Linux and Windows.
+
+## Release
+
+Set the version in `Cargo.toml` and merge it to `main`. Then push a tag with
+the same version, such as `v0.3.0`. The workflow `release` tests that commit,
+publishes it to crates.io and makes the GitHub release. The repository secret
+`CRATES_IO_TOKEN` holds the token of crates.io.
