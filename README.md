@@ -87,5 +87,6 @@ Tested on macOS, Linux and Windows.
 
 Set the version in `Cargo.toml` and merge it to `main`. Then push a tag with
 the same version, such as `v0.3.0`. The workflow `release` tests that commit,
-publishes it to crates.io and makes the GitHub release. The repository secret
-`CRATES_IO_TOKEN` holds the token of crates.io.
+publishes it to crates.io and makes the GitHub release. crates.io knows the
+workflow as a [trusted publisher](https://crates.io/docs/trusted-publishing),
+so the repository holds no token.
