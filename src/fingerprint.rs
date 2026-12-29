@@ -18,9 +18,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::{MAIN_SEPARATOR, Path};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
-use crate::target_dir::profile_dirs;
+use crate::target_dir::{Unit, profile_dirs, units};
 use crate::tree_copy::set_times;
 
 /// What the records change: counts for the report.
@@ -102,37 +102,26 @@ pub(crate) fn move_fingerprints(target: &Path, seed: &Path, tree: &Path) -> io::
     let roots = Roots::new(seed, tree);
     let mut moved = Moved::default();
     for profile in profile_dirs(target)? {
-        let holds_seed_path = units_holding_seed_paths(&profile, &roots)?;
-        let fingerprints = profile.join(".fingerprint");
-        for unit in fs::read_dir(&fingerprints)? {
-            let unit = unit?.path();
-            move_unit(&profile, &unit, &roots, &holds_seed_path, &mut moved)?;
+        let units = units(&profile);
+        let holds_seed_path = units_holding_seed_paths(&units, &roots)?;
+        for unit in &units {
+            move_unit(unit, &roots, &holds_seed_path, &mut moved)?;
         }
     }
     Ok(moved)
 }
 
-fn unit_hash(name: &str) -> &str {
-    name.rsplit_once('-').map_or(name, |(_, hash)| hash)
-}
-
 fn move_unit(
-    profile: &Path,
-    unit: &Path,
+    unit: &Unit,
     roots: &Roots,
-    holds_seed_path: &HashSet<String>,
+    holds_seed_path: &HashSet<&str>,
     moved: &mut Moved,
 ) -> io::Result<()> {
-    let name = unit
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let output = profile.join("build").join(&name).join("output");
+    let output = &unit.script_output;
     let mut rewrites = Vec::new();
-    let mut stale = holds_seed_path.contains(unit_hash(&name));
+    let mut stale = holds_seed_path.contains(unit.hash.as_str());
     if !stale {
-        for record in fs::read_dir(unit)? {
+        for record in fs::read_dir(&unit.fingerprint)? {
             let record = record?.path();
             let data = fs::read(&record)?;
             if !roots.named_in(&data) {
@@ -151,7 +140,7 @@ fn move_unit(
         }
     }
     if !stale && output.is_file() {
-        let original = fs::read(&output)?;
+        let original = fs::read(output)?;
         let data = replace_all(
             &original,
             &roots.below_seed("target"),
@@ -164,13 +153,13 @@ fn move_unit(
         }
     }
     if stale {
-        fs::remove_dir_all(unit)?;
+        fs::remove_dir_all(&unit.fingerprint)?;
         if output.is_file() {
             // Cargo fingerprints a build script that is about to run from its
             // previous output's watch list; seed paths left there would change
             // the run's fingerprint once more on the next build.
-            let data = replace_all(&fs::read(&output)?, &roots.seed, &roots.tree);
-            fs::write(&output, data)?;
+            let data = replace_all(&fs::read(output)?, &roots.seed, &roots.tree);
+            fs::write(output, data)?;
         }
         moved.rebuilds += 1;
         return Ok(());
@@ -241,65 +230,59 @@ fn move_dep_info(data: &[u8], roots: &Roots) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Hashes of the units in `profile` whose code may hold a path into the seed.
-fn units_holding_seed_paths(profile: &Path, roots: &Roots) -> io::Result<HashSet<String>> {
+/// Hashes of those of `units` whose code may hold a path into the seed.
+fn units_holding_seed_paths<'a>(units: &'a [Unit], roots: &Roots) -> io::Result<HashSet<&'a str>> {
     let seed_target = roots.below_seed("target");
     let mut hashes = HashSet::new();
-    for dep_info in rustc_dep_infos(profile)? {
-        let data = fs::read(&dep_info)?;
-        let stem = dep_info
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let hash = unit_hash(&stem).to_owned();
-        if checks_only(&data, &hash) {
-            continue;
-        }
-        let names_seed = data
-            .split(|&byte| byte == b'\n')
-            .filter_map(|line| line.strip_prefix(b"# env-dep:"))
-            .any(|assignment| {
-                let (name, value) = match find(assignment, b"=") {
-                    Some(at) => (&assignment[..at], unescape_env(&assignment[at + 1..])),
-                    None => (assignment, Vec::new()),
-                };
-                roots.named_in(&value) && !(name == b"OUT_DIR" && value.starts_with(&seed_target))
-            });
-        if names_seed {
-            hashes.insert(hash);
+    for unit in units {
+        for dep_info in rustc_dep_infos(unit)? {
+            let data = fs::read(&dep_info)?;
+            if checks_only(&data, &unit.hash) {
+                continue;
+            }
+            let names_seed = data
+                .split(|&byte| byte == b'\n')
+                .filter_map(|line| line.strip_prefix(b"# env-dep:"))
+                .any(|assignment| {
+                    let (name, value) = match find(assignment, b"=") {
+                        Some(at) => (&assignment[..at], unescape_env(&assignment[at + 1..])),
+                        None => (assignment, Vec::new()),
+                    };
+                    roots.named_in(&value)
+                        && !(name == b"OUT_DIR" && value.starts_with(&seed_target))
+                });
+            if names_seed {
+                hashes.insert(unit.hash.as_str());
+            }
         }
     }
     Ok(hashes)
 }
 
-/// rustc's dep-info files: `deps/*.d` and the build scripts' `build/*/*.d`.
-fn rustc_dep_infos(profile: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+/// rustc's dep-info files of `unit`: `deps/*.d` and a build script's
+/// `build/*/*.d` of older cargo, `out/*.d` of newer cargo.
+fn rustc_dep_infos(unit: &Unit) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    let mut collect = |dir: &Path| -> io::Result<()> {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries {
-                let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "d") {
-                    found.push(path);
-                }
+    for path in &unit.paths {
+        if !path.is_dir() {
+            found.push(path.clone());
+            continue;
+        }
+        for dir in [path.clone(), path.join("out")] {
+            for entry in fs::read_dir(dir).into_iter().flatten() {
+                found.push(entry?.path());
             }
         }
-        Ok(())
-    };
-    collect(&profile.join("deps"))?;
-    if let Ok(builds) = fs::read_dir(profile.join("build")) {
-        for build in builds {
-            collect(&build?.path())?;
-        }
     }
+    found.retain(|path| path.extension().is_some_and(|ext| ext == "d") && path.is_file());
     Ok(found)
 }
 
 /// Whether every output the dep-info names is metadata: a check, no code.
-/// Each output is a rule of its own, and only outputs carry the unit's hash.
+/// Each output is a rule of its own, and only outputs carry the unit's hash:
+/// in their name, or in the name of the folder around `out`. The files that a
+/// build script made are in such a folder of their own, under another hash.
 fn checks_only(data: &[u8], hash: &str) -> bool {
-    let marker = format!("-{hash}");
     // A rule ends at ": " or at a closing ':'; a drive letter's colon is
     // followed by a separator.
     let rule_of = |line: &'_ [u8]| -> Option<Vec<u8>> {
@@ -312,11 +295,10 @@ fn checks_only(data: &[u8], hash: &str) -> bool {
         .filter(|line| !line.starts_with(b"#"))
         .filter_map(rule_of)
         .filter(|rule| {
-            let base = rule
-                .rsplit(|&byte| byte == b'/' || byte == b'\\')
-                .next()
-                .unwrap_or(rule);
-            find(base, marker.as_bytes()).is_some()
+            let mut parts = rule.rsplit(|&byte| byte == b'/' || byte == b'\\');
+            let base = parts.next().unwrap_or(rule);
+            find(base, format!("-{hash}").as_bytes()).is_some()
+                || parts.any(|part| part == hash.as_bytes())
         })
         .all(|output| output.ends_with(b".rmeta") || output.ends_with(b".d"))
 }

@@ -1,8 +1,10 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use crate::target_dir::profile_dirs;
+use crate::target_dir::{LOCKS, profile_dirs};
 
 /// Cargo's build locks on one target, held shared.
 ///
@@ -18,7 +20,7 @@ impl BuildLock {
     pub(crate) fn try_shared(target: &Path) -> io::Result<Option<BuildLock>> {
         let mut files = Vec::new();
         for profile in profile_dirs(target)? {
-            for name in [".cargo-build-lock", ".cargo-artifact-lock", ".cargo-lock"] {
+            for name in LOCKS {
                 let Ok(file) = File::open(profile.join(name)) else {
                     continue;
                 };
@@ -29,5 +31,20 @@ impl BuildLock {
             }
         }
         Ok(Some(BuildLock { _files: files }))
+    }
+
+    /// The same locks, asked for again until `patience` ends: a target that
+    /// several people build in is free only between two builds.
+    pub(crate) fn wait_shared(target: &Path, patience: Duration) -> io::Result<Option<BuildLock>> {
+        let start = Instant::now();
+        loop {
+            if let Some(lock) = BuildLock::try_shared(target)? {
+                return Ok(Some(lock));
+            }
+            if start.elapsed() >= patience {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
     }
 }

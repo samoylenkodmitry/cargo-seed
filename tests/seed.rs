@@ -403,32 +403,78 @@ fn age(path: &Path, minutes: u64) {
     file.set_modified(then).unwrap();
 }
 
+/// The folders with cargo's records in the profile `debug`, each with the
+/// name of its package, wherever the cargo that runs the tests keeps them.
+fn records(debug: &Path) -> Vec<(String, PathBuf)> {
+    let dirs = |dir: &Path| -> Vec<(String, PathBuf)> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                )
+            })
+            .filter(|(_, path)| path.is_dir())
+            .collect()
+    };
+    let old = dirs(&debug.join(".fingerprint"))
+        .into_iter()
+        .map(|(name, path)| (name.rsplit_once('-').unwrap().0.to_owned(), path));
+    let new = dirs(&debug.join("build"))
+        .into_iter()
+        .flat_map(|(package, dir)| {
+            dirs(&dir)
+                .into_iter()
+                .map(move |(_, unit)| (package.clone(), unit.join("fingerprint")))
+        })
+        .filter(|(_, path)| path.is_dir());
+    old.chain(new).collect()
+}
+
+/// Makes every build in the target of `tree` look `minutes` old.
+fn age_builds(tree: &Path, minutes: u64) {
+    let debug = tree.join("target/debug");
+    for (_, dir) in records(&debug) {
+        for record in fs::read_dir(&dir).unwrap() {
+            age(&record.unwrap().path(), minutes);
+        }
+        age(&dir, minutes);
+    }
+    if debug.join(".fingerprint").exists() {
+        age(&debug.join(".fingerprint"), minutes);
+    }
+    age(&debug, minutes);
+    age(&tree.join("target"), minutes);
+}
+
 #[test]
-fn prune_removes_idle_incremental_state_but_not_a_busy_targets() {
+fn prune_removes_idle_incremental_state_but_not_while_a_build_runs() {
     let fixture = Fixture::new();
     let seed = fixture.seed();
-    let idle_tree = fixture.worktree("idle", "HEAD");
+    let quiet_tree = fixture.worktree("quiet", "HEAD");
     let busy_tree = fixture.worktree("busy", "HEAD");
-    for tree in [&idle_tree, &busy_tree] {
+    for tree in [&quiet_tree, &busy_tree] {
         for (name, minutes) in [("idle_crate-1", 600), ("recent_crate-2", 5)] {
             let dir = tree.join("target/debug/incremental").join(name);
             write(&dir.join("s-session/query-cache.bin"), "state");
             age(&dir, minutes);
         }
-        fs::create_dir_all(tree.join("target/debug/.fingerprint")).unwrap();
-        let built = if tree == &busy_tree { 1 } else { 600 };
-        age(&tree.join("target/debug/.fingerprint"), built);
-        age(&tree.join("target/debug"), built);
+        write(&tree.join("target/debug/.cargo-build-lock"), "");
     }
     let idle = |tree: &Path| tree.join("target/debug/incremental/idle_crate-1").exists();
 
     fixture.cargo_seed(&seed, &["seed", "prune"]);
-    assert!(idle(&idle_tree), "a dry run removed state");
+    assert!(idle(&quiet_tree), "a dry run removed state");
 
-    fixture.cargo_seed(&seed, &["seed", "prune", "--apply"]);
-    assert!(!idle(&idle_tree), "idle state stayed");
+    let _build = hold_build_lock(&busy_tree);
+    let report = fixture.cargo_seed(&seed, &["seed", "prune", "--wait-seconds", "0", "--apply"]);
+    // A build that ended a moment ago keeps no idle state.
+    assert!(!idle(&quiet_tree), "idle state stayed");
     assert!(
-        idle_tree
+        quiet_tree
             .join("target/debug/incremental/recent_crate-2")
             .exists(),
         "recent state went"
@@ -437,6 +483,29 @@ fn prune_removes_idle_incremental_state_but_not_a_busy_targets() {
         idle(&busy_tree),
         "a target with a build in flight lost state"
     );
+    assert!(report.contains("a build is in flight; kept"), "{report}");
+    let left: Vec<_> = fs::read_dir(quiet_tree.join("target"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["debug"], "the prune left its own folder");
+}
+
+#[test]
+fn prune_waits_for_a_build_to_end() {
+    let fixture = Fixture::new();
+    let seed = fixture.seed();
+    let idle = seed.join("target/debug/incremental/idle_crate-1");
+    write(&idle.join("s-session/query-cache.bin"), "state");
+    age(&idle, 600);
+    let build = hold_build_lock(&seed);
+    let end = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        drop(build);
+    });
+    fixture.cargo_seed(&seed, &["seed", "prune", "--apply"]);
+    end.join().unwrap();
+    assert!(!idle.exists(), "the prune did not wait");
 }
 
 #[test]
@@ -452,39 +521,39 @@ fn a_copy_carries_the_cache_tag_sweeps_recognise_even_when_the_donor_lacks_it() 
 fn prune_removes_builds_a_newer_build_replaced_and_keeps_the_target_fresh() {
     let fixture = Fixture::new();
     let seed = fixture.seed();
-    let fingerprints = seed.join("target/debug/.fingerprint");
-    let units = |prefix: &str| {
-        fs::read_dir(&fingerprints)
-            .unwrap()
-            .filter(|unit| {
-                unit.as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(prefix)
-            })
+    let builds = |package: &str| {
+        records(&seed.join("target/debug"))
+            .iter()
+            .filter(|(name, _)| name == package)
             .count()
     };
+    let new_version = |version: &str| {
+        write(
+            &seed.join("base/Cargo.toml"),
+            &format!("[package]\nname = \"base\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        );
+        fixture.cargo(&seed, &["build", "--quiet"]);
+    };
+    let prune = || {
+        let root = seed.to_str().unwrap();
+        fixture.cargo_seed(&seed, &["seed", "prune", "--root", root, "--apply"])
+    };
+    assert_eq!(builds("base"), 1);
     // The workspace was built two hours ago; then `base` gets a new version,
     // which builds `base` and its dependents again under new hashes.
-    for unit in fs::read_dir(&fingerprints).unwrap() {
-        age(&unit.unwrap().path(), 120);
-    }
-    write(
-        &seed.join("base/Cargo.toml"),
-        "[package]\nname = \"base\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
-    );
-    fixture.cargo(&seed, &["build", "--quiet"]);
-    assert_eq!(units("base-"), 2);
-    for dir in [seed.join("target/debug"), fingerprints.clone()] {
-        age(&dir, 20);
-    }
+    age_builds(&seed, 120);
+    new_version("0.2.0");
+    assert_eq!(builds("base"), 2);
+    prune();
+    assert_eq!(builds("base"), 2, "a build of the present work went");
 
-    fixture.cargo_seed(
-        &seed,
-        &["seed", "prune", "--root", seed.to_str().unwrap(), "--apply"],
-    );
-    assert_eq!(units("base-"), 1, "the replaced build of base stayed");
+    // The same after four hours: the first two builds are replaced.
+    age_builds(&seed, 240);
+    new_version("0.3.0");
+    assert_eq!(builds("base"), 3);
+    let report = prune();
+    assert_eq!(builds("base"), 1, "the replaced builds stayed: {report}");
+    assert!(builds("watcher") > 0, "a live build went");
     assert_eq!(
         fixture.compiled(&seed),
         Vec::<String>::new(),
@@ -495,8 +564,18 @@ fn prune_removes_builds_a_newer_build_replaced_and_keeps_the_target_fresh() {
 
 #[test]
 fn dedupe_shares_only_identical_files_and_keeps_their_content_and_times() {
-    let root =
-        plain_path(&std::env::temp_dir()).join(format!("cargo-seed-dedupe-{}", std::process::id()));
+    // The folder of cargo's records, then that of the compiled files.
+    dedupe_in("old", ".fingerprint/same-0123456789abcdef", "deps");
+    dedupe_in(
+        "new",
+        "build/same/0123456789abcdef/fingerprint",
+        "build/same/0123456789abcdef/out",
+    );
+}
+
+fn dedupe_in(layout: &str, records: &str, outputs: &str) {
+    let root = plain_path(&std::env::temp_dir())
+        .join(format!("cargo-seed-dedupe-{layout}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let same: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
     let mut other = same.clone();
@@ -507,27 +586,33 @@ fn dedupe_shares_only_identical_files_and_keeps_their_content_and_times() {
             &target.join("CACHEDIR.TAG"),
             "Signature: 8a477f597d28d172789f06886806bc55\n",
         );
-        fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
-        fs::create_dir_all(target.join("debug/deps")).unwrap();
-        fs::write(
-            target.join("debug/deps/libsame-0123456789abcdef.rlib"),
-            &same,
-        )
-        .unwrap();
-        fs::write(target.join("debug/deps/libodd-0123456789abcdef.rlib"), odd).unwrap();
-        for path in [
-            "debug/deps/libsame-0123456789abcdef.rlib",
-            "debug/deps/libodd-0123456789abcdef.rlib",
-            "debug/.fingerprint",
-        ] {
-            age(&target.join(path), 120);
+        let debug = target.join("debug");
+        write(&debug.join(".cargo-build-lock"), "");
+        fs::create_dir_all(debug.join(records)).unwrap();
+        fs::create_dir_all(debug.join(outputs)).unwrap();
+        for (name, bytes) in [("libsame", &same), ("libodd", odd)] {
+            let file = debug
+                .join(outputs)
+                .join(format!("{name}-0123456789abcdef.rlib"));
+            fs::write(&file, bytes).unwrap();
+            age(&file, 120);
+        }
+        for dir in debug.join(records).ancestors().take(5) {
+            if dir.starts_with(&target) {
+                age(dir, 120);
+            }
         }
     }
     let modified = |repo: &str, name: &str| {
-        fs::metadata(root.join(repo).join("target/debug/deps").join(name))
-            .unwrap()
-            .modified()
-            .unwrap()
+        fs::metadata(
+            root.join(repo)
+                .join("target/debug")
+                .join(outputs)
+                .join(name),
+        )
+        .unwrap()
+        .modified()
+        .unwrap()
     };
     let before = modified("two", "libsame-0123456789abcdef.rlib");
     let tool = |args: &[&str]| {
@@ -548,14 +633,21 @@ fn dedupe_shares_only_identical_files_and_keeps_their_content_and_times() {
         assert_eq!(
             fs::read(
                 root.join(repo)
-                    .join("target/debug/deps/libsame-0123456789abcdef.rlib")
+                    .join("target/debug")
+                    .join(outputs)
+                    .join("libsame-0123456789abcdef.rlib")
             )
             .unwrap(),
             same
         );
     }
     assert_eq!(
-        fs::read(root.join("two/target/debug/deps/libodd-0123456789abcdef.rlib")).unwrap(),
+        fs::read(
+            root.join("two/target/debug")
+                .join(outputs)
+                .join("libodd-0123456789abcdef.rlib")
+        )
+        .unwrap(),
         other
     );
     assert_eq!(
@@ -624,15 +716,37 @@ fn gc_removes_targets_unused_for_days_and_keeps_recent_and_busy_ones() {
     let old = fixture.seeded("old", "HEAD");
     let recent = fixture.seeded("recent", "HEAD");
     let busy = fixture.seeded("busy", "HEAD");
-    for (tree, minutes) in [(&old, 5 * 24 * 60), (&recent, 3 * 60), (&busy, 5 * 24 * 60)] {
-        for dir in [
-            tree.join("target/debug/.fingerprint"),
-            tree.join("target/debug"),
-            tree.join("target"),
-        ] {
-            age(&dir, minutes);
-        }
+    let used = fixture.seeded("used", "HEAD");
+    // Results of a test run, beside the output of cargo and in the folder of a
+    // target platform.
+    let results =
+        ["target/results/run.log", "target/a-triple/screens/one.png"].map(|path| used.join(path));
+    write(&used.join("target/a-triple/CACHEDIR.TAG"), "Signature:");
+    write(&used.join("target/a-triple/debug/.cargo-lock"), "");
+    for result in &results {
+        write(result, "result");
     }
+    for (tree, minutes) in [
+        (&old, 5 * 24 * 60),
+        (&used, 5 * 24 * 60),
+        (&recent, 3 * 60),
+        (&busy, 5 * 24 * 60),
+    ] {
+        for dir in ["target/a-triple/debug", "target/a-triple"] {
+            if tree.join(dir).exists() {
+                age(&tree.join(dir), minutes);
+            }
+        }
+        age_builds(tree, minutes);
+    }
+    // The records of one unit tell that a build used the old folder again.
+    let again = fixture.seeded("again", "HEAD");
+    age_builds(&again, 5 * 24 * 60);
+    let (_, unit) = records(&again.join("target/debug")).remove(0);
+    age(
+        &fs::read_dir(&unit).unwrap().next().unwrap().unwrap().path(),
+        60,
+    );
     // Other tools tag their caches the same way, ruff for one.
     let other_cache = fixture.root.join("tool/.ruff_cache");
     write(
@@ -660,12 +774,35 @@ fn gc_removes_targets_unused_for_days_and_keeps_recent_and_busy_ones() {
     };
     gc(false);
     assert!(old.join("target").exists(), "a dry run removed a target");
+    // A prune right before is no build.
+    let idle = old.join("target/debug/incremental/idle_crate-1");
+    write(&idle.join("s-session/query-cache.bin"), "state");
+    age(&idle, 600);
+    age_builds(&old, 5 * 24 * 60);
+    let options = ["--wait-seconds", "0", "--apply"];
+    fixture.cargo_seed(
+        &seed,
+        &[&["seed", "prune", "--root", &root][..], &options].concat(),
+    );
+    assert!(!idle.exists(), "idle state stayed");
     gc(true);
     assert!(
         !old.join("target").exists(),
         "a target unused for 5 days stayed"
     );
     assert!(recent.join("target").exists(), "a recent target went");
+    assert!(
+        again.join("target/debug").exists(),
+        "a target with a recent second build went"
+    );
+    for result in &results {
+        assert!(result.exists(), "{} went", result.display());
+    }
+    assert!(
+        !used.join("target/debug").exists() && !used.join("target/a-triple/debug").exists(),
+        "the builds beside the results stayed"
+    );
+    assert!(used.join("target/CACHEDIR.TAG").exists(), "the tag went");
     assert!(
         busy.join("target").exists(),
         "a target with a build running went"
