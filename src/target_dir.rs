@@ -176,9 +176,9 @@ pub(crate) fn cargo_targets(root: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// The time of the newest build in the target. Cargo renews the time of a
-/// profile's directory, of `.fingerprint` or of a package's folder in `build`
-/// when it makes something new there, and rewrites the records of a unit that
-/// it builds again.
+/// profile's directory or of `.fingerprint` when it makes something new there,
+/// and rewrites the records of a unit that it builds again. The folders in
+/// `build` say nothing: a prune changes them too.
 pub(crate) fn newest_build(target: &Path) -> io::Result<Option<SystemTime>> {
     let mut newest = None;
     let mut see = |time: io::Result<SystemTime>| newest = newest.max(time.ok());
@@ -186,9 +186,6 @@ pub(crate) fn newest_build(target: &Path) -> io::Result<Option<SystemTime>> {
     for profile in profile_dirs(target)? {
         see(modified(&profile));
         see(modified(&profile.join(".fingerprint")));
-        for (_, package) in subdirs(&profile.join("build")) {
-            see(modified(&package));
-        }
         for unit in units(&profile) {
             see(unit.built());
         }

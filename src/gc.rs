@@ -84,10 +84,10 @@ fn remove(target: &Path, apply: bool) -> io::Result<Option<Vec<PathBuf>>> {
         if !apply {
             return Ok(Some(kept));
         }
+        // Windows renames no folder with an open file in it, such as the locks.
+        #[cfg(windows)]
+        drop(_lock);
         if kept.is_empty() {
-            // Windows renames no folder with an open file in it.
-            #[cfg(windows)]
-            drop(_lock);
             fs::rename(target, &staged)?;
         } else {
             fs::create_dir(&staged)?;

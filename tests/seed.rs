@@ -443,9 +443,6 @@ fn age_builds(tree: &Path, minutes: u64) {
         }
         age(&dir, minutes);
     }
-    for package in fs::read_dir(debug.join("build")).unwrap() {
-        age(&package.unwrap().path(), minutes);
-    }
     if debug.join(".fingerprint").exists() {
         age(&debug.join(".fingerprint"), minutes);
     }
@@ -777,6 +774,17 @@ fn gc_removes_targets_unused_for_days_and_keeps_recent_and_busy_ones() {
     };
     gc(false);
     assert!(old.join("target").exists(), "a dry run removed a target");
+    // A prune right before is no build.
+    let idle = old.join("target/debug/incremental/idle_crate-1");
+    write(&idle.join("s-session/query-cache.bin"), "state");
+    age(&idle, 600);
+    age_builds(&old, 5 * 24 * 60);
+    let options = ["--wait-seconds", "0", "--apply"];
+    fixture.cargo_seed(
+        &seed,
+        &[&["seed", "prune", "--root", &root][..], &options].concat(),
+    );
+    assert!(!idle.exists(), "idle state stayed");
     gc(true);
     assert!(
         !old.join("target").exists(),
