@@ -18,6 +18,8 @@ const SAME_SESSION: Duration = Duration::from_secs(60 * 60);
 /// branches and feature sets there, and each of them needs its own build.
 const SAME_WORK: Duration = Duration::from_secs(3 * 60 * 60);
 const RECENT: Duration = Duration::from_secs(2 * 60 * 60);
+/// A build of this age keeps every build that it links.
+const LIVE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Which targets a prune looks at.
 pub(crate) enum Scope {
@@ -171,7 +173,7 @@ struct Trash {
 
 /// What a prune removes from `target`: the incremental state of crates that
 /// no build touched for `idle`, and every build that a newer build of the same
-/// unit replaced.
+/// unit replaced and no recent build links.
 ///
 /// Incremental state is most of a busy target, one directory per crate,
 /// feature set, profile and test target; rustc renews a crate's directory
@@ -189,59 +191,130 @@ fn find(target: &Path, idle: Duration) -> io::Result<Trash> {
     }
     let in_use = newest_build(target)?.is_some_and(|built| age(now, built) < RECENT);
     let session = if in_use { SAME_WORK } else { SAME_SESSION };
-    for profile in profile_dirs(target)? {
-        for unit in superseded_units(&profile, session)? {
-            trash.superseded.extend(unit);
-            trash.superseded_units += 1;
-        }
+    for unit in superseded_units(target, session, now)? {
+        trash.superseded.extend(unit);
+        trash.superseded_units += 1;
     }
     Ok(trash)
 }
 
-/// The paths of each build in `profile` that a newer build of the same unit
+/// The paths of each build in `target` that a newer build of the same unit
 /// replaced `session` or more later: same package, target, features, profile,
 /// path, kind and flags, with other dependencies or another compiler.
-fn superseded_units(profile: &Path, session: Duration) -> io::Result<Vec<Vec<PathBuf>>> {
-    let units = units(profile);
+///
+/// A replaced build stays while a build of the last day links it. Two
+/// commands can build one crate against two feature sets of a dependency, and
+/// both stay in use. The newer of them then replaces only the date.
+fn superseded_units(
+    target: &Path,
+    session: Duration,
+    now: SystemTime,
+) -> io::Result<Vec<Vec<PathBuf>>> {
+    let mut builds = Vec::new();
     let mut groups: HashMap<String, Vec<(SystemTime, usize)>> = HashMap::new();
-    for (at, unit) in units.iter().enumerate() {
-        let built = unit.built()?;
-        for record in fs::read_dir(&unit.fingerprint)? {
-            let record = record?.path();
-            if record.extension().is_none_or(|ext| ext != "json") {
-                continue;
+    for profile in profile_dirs(target)? {
+        for unit in units(&profile) {
+            let at = builds.len();
+            let built = unit.built()?;
+            let mut links = Vec::new();
+            let mut prints = Vec::new();
+            for record in fs::read_dir(&unit.fingerprint)? {
+                let record = record?.path();
+                if record.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let Ok(serde_json::Value::Object(mut fields)) =
+                    serde_json::from_slice(&fs::read(&record)?)
+                else {
+                    continue;
+                };
+                prints.extend(fingerprint(&record.with_extension("")));
+                // Each dependency is a list that ends with its fingerprint.
+                if let Some(serde_json::Value::Array(deps)) = fields.get("deps") {
+                    links.extend(
+                        deps.iter()
+                            .filter_map(|dep| dep.as_array()?.last()?.as_u64()),
+                    );
+                }
+                for varying in ["rustc", "deps", "local"] {
+                    fields.remove(varying);
+                }
+                let record_name = record.file_name().unwrap_or_default().to_string_lossy();
+                let key = format!(
+                    "{}\0{}\0{record_name}\0{}",
+                    profile.display(),
+                    unit.package,
+                    serde_json::Value::Object(fields)
+                );
+                groups.entry(key).or_default().push((built, at));
             }
-            let Ok(serde_json::Value::Object(mut fields)) =
-                serde_json::from_slice(&fs::read(&record)?)
-            else {
-                continue;
-            };
-            for varying in ["rustc", "deps", "local"] {
-                fields.remove(varying);
-            }
-            let record_name = record.file_name().unwrap_or_default().to_string_lossy();
-            let key = format!(
-                "{}\0{record_name}\0{}",
-                unit.package,
-                serde_json::Value::Object(fields)
-            );
-            groups.entry(key).or_default().push((built, at));
+            builds.push(Build {
+                paths: unit.paths,
+                built,
+                prints,
+                links,
+            });
         }
     }
-    let mut replaced = vec![false; units.len()];
-    for builds in groups.values() {
-        let Some(&(newest, _)) = builds.iter().max() else {
+    let mut replaced = vec![false; builds.len()];
+    for same in groups.values() {
+        let Some(&(newest, _)) = same.iter().max() else {
             continue;
         };
-        for &(built, at) in builds {
+        for &(built, at) in same {
             replaced[at] |= age(newest, built) >= session;
         }
     }
-    Ok(units
+    let live = (0..builds.len())
+        .filter(|&at| !replaced[at] && age(now, builds[at].built) < LIVE)
+        .collect();
+    let linked = linked(&builds, live);
+    Ok(builds
         .into_iter()
-        .zip(replaced)
-        .filter_map(|(unit, replaced)| replaced.then_some(unit.paths))
+        .enumerate()
+        .filter(|(at, _)| replaced[*at] && !linked[*at])
+        .map(|(_, build)| build.paths)
         .collect())
+}
+
+/// What a prune needs to know of one build.
+struct Build {
+    paths: Vec<PathBuf>,
+    built: SystemTime,
+    /// The fingerprints of the build, one for each record.
+    prints: Vec<u64>,
+    /// The fingerprints of the builds that it links.
+    links: Vec<u64>,
+}
+
+/// Which of `builds` the ones at `from` link, directly or through others. A
+/// build for a platform links macros and build scripts of another profile.
+fn linked(builds: &[Build], from: Vec<usize>) -> Vec<bool> {
+    let mut by_print: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (at, build) in builds.iter().enumerate() {
+        for &print in &build.prints {
+            by_print.entry(print).or_default().push(at);
+        }
+    }
+    let mut linked = vec![false; builds.len()];
+    let mut pending = from;
+    while let Some(at) = pending.pop() {
+        for link in &builds[at].links {
+            for &to in by_print.get(link).into_iter().flatten() {
+                if !std::mem::replace(&mut linked[to], true) {
+                    pending.push(to);
+                }
+            }
+        }
+    }
+    linked
+}
+
+/// The fingerprint in the file `path` of cargo: the bytes of the number, lowest
+/// first, as hex digits.
+fn fingerprint(path: &Path) -> Option<u64> {
+    let text = fs::read_to_string(path).ok()?;
+    Some(u64::from_str_radix(text.trim(), 16).ok()?.swap_bytes())
 }
 
 fn age(now: SystemTime, then: SystemTime) -> Duration {
