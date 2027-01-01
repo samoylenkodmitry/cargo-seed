@@ -40,6 +40,8 @@ runs these three, which also work alone (without `--apply` they only report):
   that a newer build of the same unit replaced, such as the old build left by
   a dependency update. A replaced build stays while it is less than an hour
   older than the newer one, or 3 hours in a target built in the last 2 hours.
+  It also stays while a build of the last day links it, so two commands that
+  need two feature sets of a dependency both keep their builds.
   When a build runs, `prune` waits 60 seconds for its end (`--wait-seconds`),
   then leaves the target alone.
 - `gc`: removes whole targets, least recently built first: every target

@@ -232,8 +232,13 @@ fn main() {
 
     /// The packages the next build compiles, sorted.
     fn compiled(&self, dir: &Path) -> Vec<String> {
+        self.compiled_for(dir, "app")
+    }
+
+    /// The packages that the next build of `package` compiles, sorted.
+    fn compiled_for(&self, dir: &Path, package: &str) -> Vec<String> {
         let mut cargo = command("cargo", dir);
-        cargo.args(["build", "-p", "app"]);
+        cargo.args(["build", "-p", package]);
         let output = cargo.output().unwrap();
         assert!(output.status.success());
         let mut names: Vec<String> = String::from_utf8_lossy(&output.stderr)
@@ -560,6 +565,112 @@ fn prune_removes_builds_a_newer_build_replaced_and_keeps_the_target_fresh() {
         "a live build went"
     );
     assert_eq!(fixture.run(&seed), fixture.expected(&seed, "1 2 data-1"));
+}
+
+#[test]
+fn prune_keeps_a_replaced_build_that_a_recent_build_links() {
+    let fixture = Fixture::new();
+    let seed = fixture.seed();
+    // `middle` links `base`. The program `two` turns on a feature of `base`,
+    // so cargo keeps a second build of `middle` for it.
+    write(
+        &seed.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"base\", \"middle\", \"one\", \"two\"]\n\
+         exclude = [\"paths\", \"watcher\", \"app\"]\nresolver = \"2\"\n",
+    );
+    let package = |name: &str, rest: &str| {
+        let text =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        write(
+            &seed.join(name).join("Cargo.toml"),
+            &format!("{text}{rest}"),
+        );
+    };
+    let middle = "middle = { path = \"../middle\" }\n";
+    package("base", "[features]\nextra = []\n");
+    package("middle", "[dependencies]\nbase = { path = \"../base\" }\n");
+    package("one", &format!("[dependencies]\n{middle}"));
+    package(
+        "two",
+        &format!(
+            "[dependencies]\n{middle}base = {{ path = \"../base\", features = [\"extra\"] }}\n"
+        ),
+    );
+    write(
+        &seed.join("middle/src/lib.rs"),
+        "pub fn twice() -> u32 { base::value() * 2 }\n",
+    );
+    for name in ["one", "two"] {
+        write(
+            &seed.join(name).join("src/main.rs"),
+            "fn main() { println!(\"{}\", middle::twice()); }\n",
+        );
+    }
+    let prune = || {
+        let root = seed.to_str().unwrap();
+        fixture.cargo_seed(&seed, &["seed", "prune", "--root", root, "--apply"])
+    };
+    let builds = || {
+        records(&seed.join("target/debug"))
+            .iter()
+            .filter(|(name, _)| name == "middle")
+            .count()
+    };
+    // Cargo builds a crate again when its source is newer than the build.
+    for source in [
+        "base/src/lib.rs",
+        "middle/src/lib.rs",
+        "one/src/main.rs",
+        "two/src/main.rs",
+    ] {
+        age(&seed.join(source), 50 * 60);
+    }
+    // Four hours ago somebody built `one`. Since then `two` was built, and
+    // `one` again after an edit, still with the old build of `middle`.
+    fs::remove_dir_all(seed.join("target")).unwrap();
+    assert_eq!(
+        fixture.compiled_for(&seed, "one"),
+        ["base", "middle", "one"]
+    );
+    age_builds(&seed, 240);
+    assert_eq!(
+        fixture.compiled_for(&seed, "two"),
+        ["base", "middle", "two"]
+    );
+    write(
+        &seed.join("one/src/main.rs"),
+        "fn main() { println!(\"one: {}\", middle::twice()); }\n",
+    );
+    assert_eq!(fixture.compiled_for(&seed, "one"), ["one"]);
+    assert_eq!(builds(), 2);
+    let report = prune();
+    for program in ["one", "two"] {
+        assert_eq!(
+            fixture.compiled_for(&seed, program),
+            Vec::<String>::new(),
+            "`{program}` lost a build that it links: {report}"
+        );
+    }
+
+    // Nobody builds `one` any more: the same build goes two days later.
+    age_builds(&seed, 48 * 60);
+    let aged = records(&seed.join("target/debug"));
+    write(
+        &seed.join("base/src/lib.rs"),
+        "pub fn value() -> u32 { 2 }\n",
+    );
+    assert_eq!(
+        fixture.compiled_for(&seed, "two"),
+        ["base", "middle", "two"]
+    );
+    let report = prune();
+    assert_eq!(builds(), 1, "the old build stayed: {report}");
+    assert!(records(&seed.join("target/debug")).len() < aged.len());
+    assert_eq!(
+        fixture.compiled_for(&seed, "two"),
+        Vec::<String>::new(),
+        "`two` lost a build that it links: {report}"
+    );
 }
 
 #[test]
